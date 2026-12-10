@@ -1,341 +1,129 @@
 ---
-title: "RSpec経験者のためのJest実行モデル：load・mock・timer・workerを一つのtimelineで読む"
+title: "RSpec 経験者のための Jest 実行モデル：mock・state・非同期・並列実行の失敗を診断する"
 emoji: "🧪"
 type: "tech"
 topics: ["jest", "javascript", "typescript", "testing", "rspec"]
 published: false
 ---
 
-> Jestを深く学ぶとは、matcherやmock APIを暗記することではない。
-> import、module evaluation、cache、worker、event loop、environment、transformを含む、
-> JavaScript test executionの境界を理解することである。
+Jest の構文は分かり、普段の test も書けます。それでも、次の失敗は RSpec の経験だけでは説明しにくいものです。
 
-## 対象バージョンと実行確認範囲
+- `jest.mock()` を書いたのに real implementation が呼ばれる
+- 前の test で変更した module state が次の test へ残る
+- fake timer を進めたのに、Promise 側の更新が終わっていない
+- local では通るのに、CI の並列実行で DB 名や port が衝突する
+- jsdom では通るのに、実 browser では click できない
+- `No tests found`、または `Test suite failed to run` のまま test body へ入らない
 
-この記事の技術確認日は**2026-07-23**、掲載例の実行確認日は**2026-07-21**である。
+これらは別々の API の問題に見えますが、確認することはほぼ同じです。
 
+1. **その code は、いつ評価されたか**
+2. **どの instance や state が再利用されたか**
+3. **どの境界まで Jest が隔離し、何が共有されたか**
+
+この記事は Jest 入門ではありません。Rails / RSpec には慣れており、既存の Jest suite を保守する中で、
+「なぜこの mock が効かないのか」「なぜ test の順番で結果が変わるのか」を短時間で切り分けたい人を対象にします。
+matcher の一覧、Jest 内部実装の網羅、低頻度 API の catalog は扱いません。実務の診断に直接使う境界だけに絞ります。
+
+### RSpec の経験を使える範囲
+
+RSpec で身につけた double、stub / mock、`before` / `after`、各 example の独立性に関する考え方は、そのまま役立ちます。
+ただし、次の三点は同じ感覚で扱えません。
+
+- `beforeEach` は module の読み込みを巻き戻さない
+- source 上の記述順と、mock の登録順が一致しない場合がある
+- example を分けても、module state、DB、Redis、port が同じ境界で隔離されるとは限らない
+
+RSpec の経験が不要なのではありません。**どこまで移植でき、どこから JavaScript runtime 固有の話になるか**を知ることが重要です。
+
+## この記事を読むメリット
+
+読了後は、Jest の failure を API 名から当てずっぽうで直すのではなく、最初に調べる場所を選べるようになります。
+
+| 症状 | 最初に確認すること | 該当章 |
+|---|---|---|
+| mock が効かない | target module は mock 登録前に評価済みか | §1 |
+| test の順番で結果が変わる | 同じ file で module instance を共有していないか | §2 |
+| timer 後の更新がない | timer callback 内に Promise reaction が残っていないか | §3 |
+| CI だけ落ちる | DB、Redis、port、filesystem を共有していないか | §4 |
+| jsdom と browser で結果が違う | test environment が保証する範囲はどこまでか | §5 |
+| test が始まらない | discovery されていないのか、load 中に止まったのか | §6 |
+
+**最優先で読むのは §1〜§3 です。** ここだけで、mock 不発、module state の残留、非同期 test の多くを説明できます。
+§4 は並列実行を使う project、§5 は React などの UI、§6 は config や build 周辺の failure を扱うときに参照してください。
+
+## 検証条件
+
+- 技術確認日: **2026-07-23**
+- 掲載した中心例の実行確認日: **2026-07-21**
 - Node.js: **24.18.0 LTS**
 - npm: **11.16.0**
 - installed `jest`: **30.4.2**
-- `@jest/globals`: **30.4.1**
 - `babel-jest`: **30.4.1**
 - `jest-environment-jsdom`: **30.4.1**
-- `@babel/core`: **7.28.4**
-- `@babel/preset-typescript`: **7.27.1**
 
-Node.js 24.18.0は2026-06-23公開のLTSで、archive metadata上のnpmは11.16.0である
-（[Node.js v24.18.0 archive](https://nodejs.org/en/download/archive/v24.18.0)）。
-Jest 30.4のESM supportは公式documentation上もexperimentalであり、native ESM例では
-`--experimental-vm-modules`を使う
-（[Jest: ECMAScript Modules](https://jestjs.io/docs/ecmascript-modules)）。
+本稿の Jest 実行例は、stable な API と CommonJS の実行経路に限定しています。
 
-import順、CJS/ESM mock、cache、fake timer、same-process file isolation、Node/jsdom、setup、source mapを
-上記環境で確認した。出力はpathと時間を省いた抜粋で、全掲載fileを一括再実行した意味ではない。
-§8のworker-pool観測例とPlaywright codeは未実行である。
+## まず使う三つの診断軸
 
-:::message alert
-version依存の実装観測とpublic API contractを分ける。別versionへ無条件に一般化しない。
-:::
+Jest の test file に書いた code は、すべてが test body の実行時に動くわけではありません。
 
-## 1. この記事で学ぶこと
+```text
+load / evaluation
+  ├─ dependency と test file の top-level を実行する
+  └─ test file の評価中に describe callback が同期実行され、
+      test と beforeEach などが登録される
 
-RSpecのtest double、setup/cleanup、example独立性は移植できるが、次に一対一対応はない。
-
-- static module graphとdynamic `import()`
-- CJSとESMで異なるloading・mock semantics
-- transformが行うJest固有のmock call hoisting
-- Nodeのmodule cacheとJest Runtimeのmodule registry
-- timer callback、Promise reaction、`process.nextTick`
-- test file、environment、worker process、外部resourceの異なる境界
-- resolver、transformer、setup、source map
-
-一回のtest runを3段階へ分ける。
-
-1. **test fileのloadとtop-level evaluation**
-2. **`describe`、`test`、hookによるdefinition registration**
-3. **登録済みhookとtest bodyのexecution**
-
-`describe` callbackはload中にdefinition treeを作る。hook/test callbackはregistration後にrunnerが実行する。
-
-この区別を起点に、mock不発、module state残留、Promise未完了、resource collision、toolchain failureを診断する。
-
-## 2. Jestの実行pipeline全体像
-
-Jestは**test fileごとのlifecycle**と**各module loadの内部処理**を分けて考える。
-
-```mermaid
-flowchart TD
-  A[CLI / package script] --> B[config読み込み]
-  B --> C[test discovery]
-  C --> D[test fileをschedule]
-  D --> E[environment constructor / Runtime準備]
-  E --> F[setupFilesをload]
-  F --> G[environment.setup hook]
-  G --> H[test frameworkを実行しglobalsを導入]
-  H --> I[setupFilesAfterEnvをload]
-  I --> J[test moduleをload]
-  J --> K[describe / test / hookを登録]
-  K --> L[hookとtest bodyを実行]
-  L --> M[result / stack traceをreport]
-
-  subgraph ML[各module loadの内側]
-    R[resolve specifier] --> C1{module instance registry hit?}
-    C1 -- yes --> U[既存module instanceをreuse]
-    C1 -- no --> X{transformが必要?}
-    X -- no --> V[link / evaluate]
-    X -- yes --> C2{transform output cache hit?}
-    C2 -- yes --> O[変換済みcode / mapをreuse]
-    C2 -- no --> T[transform code / optional map]
-    O --> V
-    T --> V
-    O -. mapがあれば .-> M
-    T -. mapがあれば .-> M
-  end
-
-  F -. setup module .-> R
-  I -. setup module .-> R
-  J -. test / dependency module .-> R
+execution
+  └─ test file の評価完了後、beforeEach、test body、afterEach などを実行する
 ```
 
-Jest 30.4.2ではenvironment constructorとRuntime準備後に`setupFiles`をloadし、
-`environment.setup()`、test frameworkへ進む。resolver/transformerは一括前処理ではなく、setup、test、dependencyの
-loadごとに働く。module registryはinstance、transform cacheは変換済みcode/mapを再利用する。
+この区別が重要なのは、**後から値を変えても、すでに評価済みの module や作成済みの closure には間に合わない**からです。
 
-### 最小setup
+- module が top-level で `process.env` を読んだ後に、test body で環境変数を変えても遅い
+- dependency が読み込まれた後に mock を登録しても、既存の参照は変わらない
+- `beforeEach` を実行しても、cache 済みの module top-level は自動で再実行されない
 
-CJS、native ESM、TypeScriptはconfigを分ける。
-
-```json:package.json
-{
-  "name": "jest-execution-model-lab",
-  "private": true,
-  "engines": {
-    "node": "24.18.0",
-    "npm": "11.16.0"
-  },
-  "packageManager": "npm@11.16.0",
-  "scripts": {
-    "test:cjs": "jest --config jest.cjs.config.cjs",
-    "test:esm": "NODE_OPTIONS=--experimental-vm-modules jest --config jest.esm.config.cjs",
-    "test:ts": "jest --config jest.ts.config.cjs",
-    "test:setup": "jest --config jest.setup.config.cjs"
-  },
-  "devDependencies": {
-    "@babel/core": "7.28.4",
-    "@babel/preset-typescript": "7.27.1",
-    "@jest/globals": "30.4.1",
-    "babel-jest": "30.4.1",
-    "jest": "30.4.2",
-    "jest-environment-jsdom": "30.4.1"
-  }
-}
-```
-
-```js:jest.cjs.config.cjs
-module.exports = {
-  testEnvironment: 'node',
-  testMatch: ['<rootDir>/examples/**/*.test.js'],
-};
-```
-
-```js:jest.esm.config.cjs
-module.exports = {
-  testEnvironment: 'node',
-  transform: {},
-  testMatch: ['<rootDir>/examples/**/*.test.mjs'],
-};
-```
-
-各scriptはcase launcherである。意図的failureもあるため、本文では`--runTestsByPath`で対象fileを指定する。
-引数なしの`test:cjs`を全件greenのsuiteとは扱わない。
-
-初回は`npm install`でlockfileを生成し、以後は`npm ci`を使う。
-exact direct dependencyだけではtransitive treeを固定できない。
-
-```bash
-npm install
-node -p "require('./node_modules/jest/package.json').version"
-# 30.4.2
-```
-
-## 3. static importとdynamic import
-
-### Mental model
-
-static `import` declarationは、そのsource行へ到達したときに実行される通常命令ではない。
-module bodyを評価する前にdependency graphへ入り、dependencyのlink・evaluationがimporter bodyより先に進む。
-static importはtop-levelにしか書けず、条件分岐やtest callbackへ移して遅延できない。
-実行時にloadしたい場合は、Promiseを返すdynamic `import()`を使う。
-
-### static import
+static import を使う application code では、dependency の評価が importer 本体より先に完了します。
+これは Jest 固有の挙動ではなく、JavaScript の module semantics です。
 
 ```js:examples/import-order/dependency.mjs
-console.log('1 dependency: top-level');
+console.log('1 dependency');
 export const value = 42;
 ```
 
-```js:examples/import-order/static.test.mjs
-console.log('2 test file: source line before import');
-
+```js:examples/import-order/main.mjs
+console.log('2 source line before import');
 import {value} from './dependency.mjs';
-
-console.log('3 test file: after import');
-
-describe('static import', () => {
-  console.log('4 describe: registration');
-
-  beforeAll(() => console.log('5 beforeAll'));
-
-  test('uses value', () => {
-    console.log('6 test body');
-    expect(value).toBe(42);
-  });
-});
+console.log('3 importer', value);
 ```
 
 ```bash
-npm run test:esm -- \
-  --runInBand \
-  --runTestsByPath examples/import-order/static.test.mjs
+node examples/import-order/main.mjs
 ```
 
 ```text
-1 dependency: top-level
-2 test file: source line before import
-3 test file: after import
-4 describe: registration
-5 beforeAll
-6 test body
+1 dependency
+2 source line before import
+3 importer 42
 ```
 
-source上の先頭logよりdependencyが先に評価される。続いてtest fileのtop-levelとregistration、
-その後にhookとtest bodyが動く。
+source 上で import 宣言より前に見える行があっても、dependency が先に評価されます。
+一方、Jest の `describe` callback は test body ではなく、test file の評価中に同期実行されます。
 
-### dynamic import
+以降の章では、failure が出たら常に次の三問へ戻ります。
 
-```js:examples/import-order/dependency-dynamic.mjs
-console.log('4 dependency: dynamic top-level');
-export const value = 42;
-```
+1. **いつ**: module の評価中か、`beforeEach` / test body の実行中か
+2. **何を**: module instance、mock state、timer state のどれを再利用したか
+3. **どこまで**: test、file、worker、外部 resource のどこまで隔離されたか
 
-```js:examples/import-order/dynamic.test.mjs
-console.log('1 test file: top-level');
+## 1. 不具合例：mock が効かない — target module の読み込みが先に終わっている
 
-let value;
+この章は最重要です。Jest で mock が効かないときは、factory の中身より先に、target module の読み込み時点を確認します。
 
-describe('dynamic import', () => {
-  console.log('2 describe: registration');
+### `jest.mock` の登録と factory の評価は別です
 
-  beforeAll(async () => {
-    console.log('3 before import()');
-    ({value} = await import('./dependency-dynamic.mjs'));
-    console.log('5 after import()');
-  });
-
-  test('uses value', () => {
-    console.log('6 test body');
-    expect(value).toBe(42);
-  });
-});
-```
-
-```bash
-npm run test:esm -- \
-  --runInBand \
-  --runTestsByPath examples/import-order/dynamic.test.mjs
-```
-
-順序は`1 → 2 → 3 → 4 → 5 → 6`になる。`import()`は評価を遅らせるが、fresh instanceを作るAPIではない。
-
-top-level `await`を含むdependencyはdependent moduleのevaluationをsuspendさせる。
-circular dependencyでは、初期化前bindingやside effect順がgraph形状に依存する。
-「import宣言を上から逐次実行する」というmodelでは、この挙動を説明できない。
-
-## 4. module evaluationとimport時副作用
-
-ESMはresolution、linking、evaluationへ分けて考える。CJSはfilename、ESMはURL identityでinstanceを再利用する。
-Jestにはfile-local Runtime registryもあるため、Node loaderのcacheだけでfile間共有を決めてはいけない。
-
-### side-effect import、複数consumer、live binding
-
-```js:examples/module-identity/state.mjs
-console.log('state: evaluated');
-
-export let count = 0;
-
-export function increment() {
-  count += 1;
-}
-```
-
-```js:examples/module-identity/writer.mjs
-import {increment} from './state.mjs';
-
-export function write() {
-  increment();
-}
-```
-
-```js:examples/module-identity/reader.mjs
-import {count} from './state.mjs';
-
-export function read() {
-  return count;
-}
-```
-
-```js:examples/module-identity/identity.test.mjs
-import './state.mjs';
-import {write} from './writer.mjs';
-import {read} from './reader.mjs';
-
-test('same identity and live binding', () => {
-  expect(read()).toBe(0);
-  write();
-  expect(read()).toBe(1);
-});
-```
-
-`state.mjs`は同一Runtime内で一度だけ評価され、`reader`はsnapshotではなくlive bindingとして更新を観測する。
-この共有を、別test fileのRuntimeまで同じinstanceだという結論へ広げてはいけない。
-
-import時に時刻、乱数、環境変数、connectionを固定すると、最初のevaluation時点がstateへ焼き付く。
-
-```js
-// schematic: createClientはapplication側で注入または実装する
-function createRuntime({clock = Date, random = Math.random, env = process.env} = {}) {
-  return {
-    bootTime: clock.now(),
-    requestId: random(),
-    client: createClient(env.API_BASE_URL),
-  };
-}
-```
-
-入力、connection、cleanupをcallerが所有すべきならfactoryや明示的な`initialize()`へ移す。
-`resetModules()`で症状が変わっても、恒久対策とは限らない。
-
-## 5. mock hoistingとfactory評価
-
-### 三つの「先行」を混ぜない
-
-1. **JavaScriptのhoisting**: declaration bindingの仕組み
-2. **ESM static importの先行link/evaluation**: module graphの仕組み
-3. **Jest mock call hoisting**: transformが`jest.mock(...)`登録を先行させる仕組み
-
-`babel-jest`は既定でmock hoisting用pluginを含む。Jest presetを外すと、このJest固有挙動も失われ得る
-（[Jest: Code Transformation](https://jestjs.io/docs/code-transformation)）。
-
-:::message alert
-JestがJavaScriptのimport宣言をhoistしているのではない。CJS testで先行するのは`jest.mock`等のcallであり、
-ESM static importの先行処理は言語のmodule semanticsである。
-:::
-
-### CJS: 登録とfactory評価は別時点
-
-通常の`jest.mock(specifier, factory)`ではtargetをresolverが解決できるfixtureを置く。
-system上に存在しないmoduleをvirtual mockとして定義する場合は、第三引数の`{virtual: true}`を使う
-（[Jest: `jest.mock`](https://jestjs.io/docs/jest-object#jestmockmodulename-factory-options)）。
+次の例は CommonJS と Jest の標準的な transform 経路を使います。
 
 ```js:examples/mock-cjs/clock.js
 module.exports = {
@@ -354,108 +142,88 @@ module.exports = {
 ```
 
 ```js:examples/mock-cjs/hoist.test.js
-console.log('1 test: before require(service)');
+console.log('1 test file: before require(service)');
 const service = require('./service');
-console.log('5 test: after require(service)');
+console.log('5 test file: after require(service)');
 
 jest.mock('./clock', () => {
-  console.log('3 factory: evaluated');
+  console.log('3 mock factory');
   return {now: () => 123};
 });
 
-test('uses mock', () => {
-  console.log('6 test body');
-  expect(service.readNow()).toBe(123);
+describe('mock timing', () => {
+  console.log('6 describe: register test');
+
+  test('uses mocked clock', () => {
+    console.log('7 test body');
+    expect(service.readNow()).toBe(123);
+  });
 });
 ```
 
-順序は`1 → 2 → 3 → 4 → 5 → 6`。mock登録callは`require(service)`より先へ移るが、
-factoryは`service`が`clock`を要求した時点で評価される。
+出力の意味上の順序は次のとおりです。
 
-`jest.doMock`は自動hoistを避けるAPIであり、すでにload済みの参照を変更しない。
-`jest.requireActual`はactual exportsを読むが、real moduleのtop-level side effectまで避けるAPIではない。
-
-### ESM: 登録後にdynamic importする
-
-```js:examples/mock-esm/clock.mjs
-export function now() {
-  return 999;
-}
+```text
+1 test file: before require(service)
+2 service: before require(clock)
+3 mock factory
+4 service: after require(clock)
+5 test file: after require(service)
+6 describe: register test
+7 test body
 ```
 
-```js:examples/mock-esm/service.mjs
-import {now} from './clock.mjs';
+source 上では `jest.mock()` が `require('./service')` より後にあります。それでも、Jest の transform によって mock の登録 call が先行します。
+ただし、factory は `jest.mock()` の source 行で即時評価されるわけではありません。`service` が `clock` を要求した時点で評価されます。
 
-export function readNow() {
-  return now();
-}
+これは JavaScript 言語仕様の hoisting ではありません。Jest の transformer が行う source transform です。
+
+### すでに読み込まれた参照は変わりません
+
+`jest.doMock()` は自動 hoist を避け、登録順を明示するときに使います。ただし、target を先に読み込んでいれば、過去に作られた参照は変わりません。
+
+```js
+const service = require('./service');
+
+jest.doMock('./clock', () => ({now: () => 123}));
+
+expect(service.readNow()).toBe(999);
 ```
 
-次は遅すぎる。
+この場合は mock の内容ではなく、登録が遅いことが原因です。
 
-```js:examples/mock-esm/bad.test.mjs
-import {jest} from '@jest/globals';
-import {readNow} from './service.mjs';
+### 共通 setup の先行 import も確認します
 
-jest.unstable_mockModule('./clock.mjs', () => ({now: () => 123}));
+次の経路で target や dependency が先に読み込まれていると、test file 内で mock の位置を変えても直らない場合があります。
 
-test('static import made mock registration too late', () => {
-  expect(readNow()).toBe(123);
-});
+- `setupFiles`
+- `setupFilesAfterEnv`
+- 共通 helper
+- 別の dependency の top-level
+
+mock が効かないときは、次の順番で確認します。
+
+1. target または target を読む module が、test file の top-level で読み込み済みではないか
+2. `setupFiles` / `setupFilesAfterEnv` / 共通 helper が先に読み込んでいないか
+3. mock の**登録時点**と factory の**評価時点**を混同していないか
+4. module が import 時に client、環境変数、時刻を固定していないか
+
+たとえば次の値は、最初の module 評価時に固定されます。
+
+```js
+const apiBase = process.env.API_BASE_URL;
+const bootTime = Date.now();
 ```
 
-static importで`service.mjs`とdependencyが先に評価され、real値999を受けて失敗する。
-`unstable_mockModule`はfactory必須、sync/async可で、現行docsでもwork in progressである。
+各 test で制御したい値なら、module reset を繰り返すより、factory や引数として渡す設計を優先します。
 
-```js:examples/mock-esm/good.test.mjs
-import {jest} from '@jest/globals';
+## 2. 不具合例：前の test の state が残る — module instance を共有している
 
-jest.unstable_mockModule('./clock.mjs', () => ({
-  now: () => 123,
-}));
+この章も最重要です。RSpec の `before` や `let` で各 example に新しい object を作る感覚を、module の top-level へそのまま当てはめてはいけません。
 
-const {readNow} = await import('./service.mjs');
+同じ test file 内では、通常、同じ module instance が再利用されます。
 
-test('uses ESM mock', () => {
-  expect(readNow()).toBe(123);
-});
-```
-
-```bash
-# PASS: CJSではmock登録とfactory評価の順を観測する
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath examples/mock-cjs/hoist.test.js
-
-# FAIL: static import後の登録ではreal値999を受ける
-npm run test:esm -- \
-  --runInBand \
-  --runTestsByPath examples/mock-esm/bad.test.mjs
-
-# PASS: 登録後にserviceをdynamic importする
-npm run test:esm -- \
-  --runInBand \
-  --runTestsByPath examples/mock-esm/good.test.mjs
-```
-
-CJSのmock方法をnative ESMへそのまま適用できない。ESMではmock登録後にtargetをdynamic importする。
-
-## 6. module cacheとreset
-
-「reset」を一語で扱うと誤診する。
-
-| 層 | 保持するもの | 主な境界 |
-|---|---|---|
-| Node CJS cache | filenameごとのexports | loader / process |
-| Node ESM instance | URL identityごとのrecord | ESM loader context |
-| Jest module registry | Runtimeがloadしたinstance | 原則test fileごと |
-| mock state / registry | decision、履歴、実装、spy | APIごとに異なる |
-| fake timer state | virtual clock、pending timer | test environment |
-
-Jestはdefaultでtest fileごとにmodule registryを分けるが、同じfileのtestはinstanceを再利用する。
-
-```js:examples/module-cache/counter.js
-console.log('counter: evaluated');
+```js:examples/module-state/counter.js
 let value = 0;
 
 module.exports = {
@@ -464,87 +232,89 @@ module.exports = {
 };
 ```
 
-```js:examples/module-cache/leak.test.js
+```js:examples/module-state/leak.test.js
 const counter = require('./counter');
 
-test('first mutates state', () => {
+test('first test mutates module state', () => {
   expect(counter.increment()).toBe(1);
 });
 
-test('second incorrectly assumes a fresh module', () => {
+test('second test assumes a fresh module', () => {
   expect(counter.get()).toBe(0);
 });
 ```
 
-二件目は1を受け取る。修正版はfailure fileへ追記せず、独立fileにする。
+二件目は `1` を受け取ります。`beforeEach` が動いても、top-level の `require()` を自動でやり直さないためです。
 
-```js:examples/module-cache/reset.test.js
+### 修正方法は三段階で考えます
+
+#### 1. 長期的には factory へ移します
+
+```js
+function createCounter() {
+  let value = 0;
+
+  return {
+    get: () => value,
+    increment: () => ++value,
+  };
+}
+```
+
+各 test が instance を所有できます。state、入力、cleanup の owner が明確になり、Jest の cache へ依存しません。
+
+#### 2. 局所的には `isolateModules` を使います
+
+```js
+test.each(['first', 'second'])('%s gets isolated state', () => {
+  jest.isolateModules(() => {
+    const counter = require('./counter');
+    expect(counter.increment()).toBe(1);
+  });
+});
+```
+
+callback 内で読み込む module graph を sandbox registry へ閉じられます。
+
+#### 3. 診断や暫定対応では `resetModules` を使います
+
+```js
 beforeEach(() => {
   jest.resetModules();
 });
 
-test.each(['first', 'second'])('%s gets a fresh module', () => {
+test('reloads the module', () => {
   const counter = require('./counter');
   expect(counter.increment()).toBe(1);
 });
 ```
 
-```js:examples/module-cache/isolate.test.js
-test.each(['first', 'second'])('%s isolates one load', () => {
-  jest.isolateModules(() => {
-    expect(require('./counter').increment()).toBe(1);
-  });
-});
-```
+reset 後に再度読み込む必要があります。top-level で保持している古い参照は、自動で新しい instance へ置き換わりません。
 
-```bash
-# FAIL: same-file stateが残る
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath examples/module-cache/leak.test.js
+| 方法 | 向いている用途 | 弱点 |
+|---|---|---|
+| factory / DI | production 設計を改善できる | 初期修正が大きい |
+| `isolateModules` | callback 内の module graph を局所化したい | Jest 固有 code が残る |
+| `resetModules` | 原因確認、legacy code の暫定対応 | 広い再評価で原因を隠しやすい |
 
-# PASS: reset後のreloadとcallback-local isolation
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath \
-  examples/module-cache/reset.test.js \
-  examples/module-cache/isolate.test.js
-```
+### 「何を reset するか」の早見表
 
-ESM/async importには`isolateModulesAsync()`を使う。reset後はreloadが必要で、古い参照は差し替わらない。
+| 目的 | API |
+|---|---|
+| mock の call 履歴、instance、context、result を消す | `jest.clearAllMocks()` |
+| 履歴を消し、mock 実装を空関数へ reset する。original には戻さない | `jest.resetAllMocks()` |
+| `spyOn` / `replaceProperty` を original へ戻す。plain `jest.fn()` は対象外 | `jest.restoreAllMocks()` |
+| module instance を次回 load で作り直す | `jest.resetModules()` |
+| pending fake timer を破棄する | `jest.clearAllTimers()` |
 
-| 選択肢 | 修正範囲・実行cost | failure locality | production影響・保守性 |
-|---|---|---|---|
-| `resetModules` | test側の小変更。広い再評価 | 原因を隠しやすい | production変更なし。診断・暫定対応向き |
-| `isolateModules*` | callback内だけ再評価 | 対象loadを局所化 | Jest固有codeが残る |
-| factory / DI | production側も変更 | ownerとcleanupが明確 | 初期costは高いが長期保守性が高い |
+`clearAllMocks()` で module-level state は消えません。`resetModules()` で mock 履歴や timer を一括 cleanup しようとしてはいけません。
+reset 対象を間違えると、test は一時的に green になっても原因が残ります。
 
-APIの責務も分ける。
+## 3. 失敗例：timer を進めても更新されない — Promise reaction が残っている
 
-- `clearAllMocks()`: call、instance、result等の履歴をclear
-- `resetAllMocks()`: 履歴とmock implementationをreset
-- `restoreAllMocks()`: `spyOn`や`replaceProperty`をoriginalへ戻す
-- `resetModules()`: module registryをreset
-- `clearAllTimers()`: pending fake timerを破棄
+この章は、debounce、retry、polling、timeout を test する project で重要です。
 
-`resetModules()`をmock履歴やtimerの一括初期化に使わない。documented responsibilityはmodule registryである
-（[Jest: `resetModules`](https://jestjs.io/docs/jest-object#jestresetmodules)）。
-
-## 7. fake timerとmicrotask
-
-まずscheduling domainを分ける。
-
-- `setTimeout` / `setInterval`: delayに基づくtimer callback
-- Nodeの`setImmediate`: timerとは異なるevent-loop phase
-- browserの`requestAnimationFrame`: rendering update前のcallback
-- Promiseの`.then`、`await`継続、`queueMicrotask`: microtask queue
-- `process.nextTick`: Node固有の別queue
-- fake `Date`: virtual clockの現在値
-
-Jest 30.4のmodern fake timersは環境に応じて`Date`、timer、`queueMicrotask`、`nextTick`、rAF等を置換する。
-native Promise constructorやnetwork、filesystemをfakeにする仕組みではない。
-
-### timer callback内のPromise
+fake timer は clock と timer API を制御しますが、任意の Promise や I/O を自動で完了させる機能ではありません。
 
 ```js:examples/fake-timers/schedule.js
 module.exports = function schedule(events) {
@@ -555,10 +325,12 @@ module.exports = function schedule(events) {
 };
 ```
 
+同期版では、timer callback が動いた直後に assertion へ進み得ます。
+
 ```js:examples/fake-timers/sync-fails.test.js
 const schedule = require('./schedule');
 
-test('sync timer API does not wait for the Promise reaction', () => {
+test('sync API does not wait for the Promise reaction', () => {
   jest.useFakeTimers();
   const events = [];
 
@@ -569,8 +341,7 @@ test('sync timer API does not wait for the Promise reaction', () => {
 });
 ```
 
-sync版では`events`が`['timer']`の時点でassertionへ進み、失敗する。
-非同期版はtimer処理中にscheduleされたPromise callbackへ実行機会を与える。
+assertion 時点の値は `['timer']` です。timer callback 内で登録された Promise reaction がまだ反映されていません。
 
 ```js:examples/fake-timers/async-passes.test.js
 const schedule = require('./schedule');
@@ -579,7 +350,7 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-test('async API waits for the Promise reaction', async () => {
+test('async API runs the scheduled Promise reaction', async () => {
   jest.useFakeTimers();
   const events = [];
 
@@ -590,457 +361,246 @@ test('async API waits for the Promise reaction', async () => {
 });
 ```
 
-```bash
-# FAIL
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath examples/fake-timers/sync-fails.test.js
+### API は目的で選びます
 
-# PASS
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath examples/fake-timers/async-passes.test.js
-```
+| 目的 | 第一候補 |
+|---|---|
+| 指定時間だけ進める | `advanceTimersByTime()` |
+| timer 進行中の scheduled Promise reaction も実行させる | `advanceTimersByTimeAsync()` |
+| 現在 pending の世代だけ実行する | `runOnlyPendingTimers()` |
+| 有限の timer queue をすべて実行する | `runAllTimers()` / `runAllTimersAsync()` |
+| pending timer を捨てる | `clearAllTimers()` |
 
-| 目的 | sync API | async API | 注意 |
-|---|---|---|---|
-| 全pendingを進める | `runAllTimers` | `runAllTimersAsync` | 再帰はlimitへ達し得る |
-| 指定時間を進める | `advanceTimersByTime` | `...Async` | Promise callbackならasync |
-| 現在の世代だけ | `runOnlyPendingTimers` | `...Async` | 新規timerは次回へ残る |
-| 次の期限まで | `advanceTimersToNextTimer` | `...Async` | 具体msへの結合を減らす |
+callback が次の timer を登録する scheduler では、`runAllTimers()` が再帰的に追い続けます。
+`runOnlyPendingTimers()` で一世代ずつ進める方が、停止条件を検証しやすくなります。
+
+Jest 30.4 の modern fake timers は、environment に応じて `Date`、timer、`queueMicrotask`、Node.js の `process.nextTick` などを置換します。
+一方、network、filesystem、database、任意の background task は fake にしません。
+
+RSpec で時刻を固定する `travel_to` と同じものとして考えると誤ります。clock を変えることと、JavaScript の非同期 queue を進めることは別です。
+
+## 4. 失敗例：local では通るのに CI で落ちる — 外部 resource が衝突している
+
+並列実行を使わない間は後回しで構いません。ただし、CI だけで flaky になる場合は優先度が高い章です。
+
+| 境界 | Jest が主に分けるもの | 自動では分けないもの |
+|---|---|---|
+| individual test | `beforeEach` などの実行単位 | 同じ file の module state |
+| test file | environment、Runtime、module registry | filesystem、DB、Redis、port |
+| worker process | OS process memory、PID | host 上の外部 resource |
+| CI job | process 群、report | 共通 database や bucket |
+
+重要なのは、次の二点を同時に理解することです。
+
+- **test file ごとに必ず別 OS process が割り当てられるわけではない**
+- **同じ worker process でも、全 test file が同じ Jest module instance を共有するわけではない**
+
+Jest は test file ごとに environment と Runtime を作ります。一方、worker process は複数の file を処理し得ます。
+しかし、TCP port、database schema、Redis key、temporary path は Jest の Runtime 外にあるため、worker が違っても衝突します。
+
+### 実務上の対策
+
+1. Jest 起動前に run ID を一度だけ生成する
+2. resource 名へ project、run、worker、test file 由来 ID を含める
+3. TCP server は可能なら port `0` で OS へ割り当てさせる
+4. temporary directory は test ごとに作り、作成した側が cleanup する
+5. `--runInBand` で症状が消えても、並列実行を無効化して終わらせない
 
 ```js
-jest.useFakeTimers();
-const events = [];
-
-setTimeout(() => {
-  events.push('first');
-  setTimeout(() => events.push('second'), 0);
-}, 0);
-
-jest.runOnlyPendingTimers();
-expect(events).toEqual(['first']);
-
-jest.runOnlyPendingTimers();
-expect(events).toEqual(['first', 'second']);
+const runId = process.env.TEST_RUN_ID;
+const workerId = process.env.JEST_WORKER_ID ?? '1';
+const schema = `orders_${runId}_${workerId}`;
 ```
 
-recursive timerへ`runAllTimers()`を使うと、default `timerLimit`の100,000へ達し得る。
-関連APIとして`clearAllTimers()`、`getTimerCount()`、`setSystemTime()`、`runAllTicks()`がある
-（[Jest: Fake Timers](https://jestjs.io/docs/jest-object#fake-timers)）。
+`--runInBand` は、parallel collision かどうかを識別する実験として有効です。
+恒久対策は、共有 resource を namespace 化することです。
 
-async variantも任意のI/Oやbackground workを完了させる万能flushではない。
-`process.nextTick`とPromise/`queueMicrotask`の観測順も、Node versionとmodule modeを固定して確認する。
+これは RSpec でも `parallel_tests` や CI node 間の DB 分離で現れる問題に近いものです。
+ただし、Jest の module registry 境界と OS resource 境界を同じものとして扱ってはいけません。
 
-## 8. test file、worker、外部resourceの境界
+## 5. 失敗例：jsdom では通るのに browser で壊れる — environment の保証範囲が違う
 
-| 境界 | Jestが主に分けるもの | 自動では分かれないもの |
+React などの UI を test する読者には重要です。server-side code だけを扱う場合は、この章を読み飛ばせます。
+
+| environment | 向いている確認 | 保証しないもの |
 |---|---|---|
-| individual test | hook execution単位 | same-file module state |
-| test file | environment、Runtime、registry | filesystem、port、DB |
-| worker process | OS process memory、PID | host上の外部resource |
-| invocation / CI job | worker pool、report | 共通service名 |
+| Node.js | pure domain、server code、Node.js API | DOM、layout、browser security |
+| jsdom | DOM tree、attribute、query、event dispatch | layout、paint、native pointer、browser network policy |
+| real browser | layout、focus、pointer、navigation、browser policy | Node.js server runtime そのもの |
 
-`describe`はmodule registryやOS resourceを分けない。workerは複数fileを処理し得る。`--runInBand`はpoolなしのserial実行、`--maxWorkers`はworker上限で、
-`JEST_WORKER_ID`は1始まりである。
+Jest の default environment は `node` です。`document is not defined` は application logic ではなく、environment 選択の failure です。
 
-Jest 30.4のdefault上限は、single-runで利用可能core数からmain thread分を引いた数、
-watch modeで概ね半数である
-（[Jest: CLI Options](https://jestjs.io/docs/cli#--maxworkersnumstring)）。
-
-### 同じprocessでもtest fileのRuntimeは別になり得る
-
-```js:examples/worker-isolation/runtime-state.js
-console.log(
-  `runtime-state pid=${process.pid} worker=${process.env.JEST_WORKER_ID}`,
-);
-
-let value = 0;
-module.exports = {increment: () => ++value};
-```
-
-```js:examples/worker-isolation/a.test.js
-const state = require('./runtime-state');
-
-test('a', () => {
-  expect(state.increment()).toBe(1);
-});
-```
-
-```js:examples/worker-isolation/b.test.js
-const state = require('./runtime-state');
-
-test('b', () => {
-  expect(state.increment()).toBe(1);
-});
-```
-
-```bash
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath \
-  examples/worker-isolation/a.test.js \
-  examples/worker-isolation/b.test.js
-```
-
-`--runInBand`では同じOS process内でserial実行する。それでも`runtime-state`はtest fileごとの
-Runtimeで評価され、どちらも1から始まる。同じPIDは、user module instanceの共有を意味しない。
-
-### worker pool上のprocess reuseを観測する
-
-```js:examples/worker-isolation/c.test.js
-const state = require('./runtime-state');
-test('c', () => expect(state.increment()).toBe(1));
-```
-
-```bash
-npm run test:cjs -- \
-  --no-cache \
-  --maxWorkers=2 \
-  --runTestsByPath \
-  examples/worker-isolation/a.test.js \
-  examples/worker-isolation/b.test.js \
-  examples/worker-isolation/c.test.js
-```
-
-3 fileを最大2 workerへ渡すと、同じPIDが複数fileへ現れ得る一方、各counterは1から始まる。
-PID、順序、file-to-worker mappingは固定しない。
-
-`--maxWorkers=1`はworker再利用の証拠にならない。30.4.2はこのconfigでin-bandを選び得て、
-in-bandでも`JEST_WORKER_ID=1`になる。file-local Runtimeとpool上のprocess reuseを別に観測する。
-
-### external resourceは利用者がnamespace化する
-
-filesystem、temporary directory、port、DB、Redis、queue等は別workerでも共有される。
-run IDはPIDで代用せず、Jest起動前に一度だけ生成して全workerへ渡す。
-
-```bash
-TEST_RUN_ID="$(
-  node -e \
-    'process.stdout.write(require("node:crypto").randomBytes(12).toString("hex"))'
-)" npm run test:cjs -- \
-  --no-cache --maxWorkers=2 --runTestsByPath \
-  examples/worker-isolation/{a,b,c}.test.js
-```
-
-resource名にはproject、run、worker、test file由来IDを入れる。portはownerが0番で取得する。
-cleanupはrun IDで列挙できる設計やTTLも検討する。
-
-Jest 30.4.2のNodeEnvironmentはfileごとにVM contextと`process` objectを作り、sandboxの`process.env`へ
-host値をcopy/proxyする。同じPIDでもmutation共有は保証されない。これはtagged sourceの実装観測である。
-
-```js:examples/worker-isolation/child-env.test.js
-const {spawnSync} = require('node:child_process');
-
-test('passes the sandbox environment to a child explicitly', () => {
-  process.env.APP_MODE = 'test';
-
-  const child = spawnSync(
-    process.execPath,
-    ['-p', 'process.env.APP_MODE'],
-    {
-      encoding: 'utf8',
-      env: {...process.env},
-    },
-  );
-
-  expect(child.status).toBe(0);
-  expect(child.stdout.trim()).toBe('test');
-});
-```
-
-## 9. Node、DOM emulator、実browser
-
-| runtime | 主な提供物 | 保証しないもの |
-|---|---|---|
-| Node | Node API、server runtime | DOM、layout、browser security |
-| jsdom等 | DOM/HTML標準の一部 | layout、paint、native input |
-| 実browser | engine、layout、network policy | server-side Nodeそのもの |
-
-Jestのdefault environmentは`node`である。server-side codeやpure domainには自然だが、`document`は存在しない。
-
-```js:examples/environments/node-dom.test.js
-/** @jest-environment node */
-test('DOM API is unavailable', () => {
-  document.createElement('button');
-});
-```
-
-結果は`ReferenceError: document is not defined`であり、assertion failureではなくenvironment contractのfailureである。
-
-jsdomはquery、attribute、event dispatch等のlogicを検証できるが、layoutやrendering engineではない
-（[jsdom README](https://github.com/jsdom/jsdom/blob/main/README.md)）。
-
-```js:examples/environments/jsdom-click.test.js
-/** @jest-environment jsdom */
-test('programmatic click', () => {
-  document.body.innerHTML = `
-    <button id="save">Save</button>
-    <div style="position:fixed;inset:0"></div>
-  `;
-
-  let handled = false;
-  const button = document.querySelector('#save');
-  button.addEventListener('click', () => { handled = true; });
-  button.click();
-
-  expect(handled).toBe(true);
-});
-```
-
-```bash
-# FAIL: Nodeにはdocumentがない
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath examples/environments/node-dom.test.js
-
-# PASS: jsdomでprogrammatic event dispatchを確認する
-npm run test:cjs -- \
-  --runInBand \
-  --runTestsByPath examples/environments/jsdom-click.test.js
-```
-
-保証するのはprogrammatic dispatchだけである。focus/selection、layout、pointer、navigation、Service Worker、
-CORS/CSP、実network policyはreal browserへ分ける。
-
-次はPlaywrightによる境界確認の補助例である。Jestのsample executionとは別枠で扱う。
+jsdom で次の test が通っても、実際の pointer が button へ届くことは保証しません。
 
 ```js
-import {expect, test} from '@playwright/test';
-
-test('overlay blocks a real pointer action', async ({page}) => {
-  await page.setContent(`
-    <button>Save</button>
-    <div style="position:fixed;inset:0"></div>
-  `);
-
-  let clickError;
-  try {
-    await page.getByRole('button').click({timeout: 500});
-  } catch (error) {
-    clickError = error;
-  }
-
-  expect(clickError).toBeInstanceOf(Error);
-  expect(clickError.message).toMatch(/intercepts pointer events|Timeout/);
-});
+button.addEventListener('click', save);
+button.click();
+expect(save).toHaveBeenCalled();
 ```
 
-Playwrightのclickはvisibility、stability、pointer event受信可能性等を確認する
-（[Playwright: Actionability](https://playwright.dev/docs/actionability)）。
-DOM logicはJest+jsdom、browser fidelityはPlaywrightやVitest Browser Modeへ分ける。
+`button.click()` は programmatic event dispatch であり、layout や hit testing を通りません。
+overlay が button を覆っていても、この test は green になり得ます。
 
-## 10. resolver、transform、setup、source map
+### environment を選ぶ基準
 
-**Resolver**はspecifierから実fileを決める。alias、package `exports`、condition、extension、CJS/ESM entryが対象である。
-top-levelのstatic importや`require()`を解決できなければregistration前に失敗する。hookやtest body内の
-dynamic `import()` / `require()`なら、そのcallbackのexecution中に失敗する。
+- pure function、server code、Node.js API: **Node.js**
+- DOM 構造、attribute、programmatic event: **jsdom**
+- layout、focus、selection、pointer、navigation、Service Worker、CORS / CSP: **real browser**
 
-**Transformer**はresolved sourceを実行可能JavaScriptへ変える。resolverとは別責務である。
-Babel、SWC、ts-jestはいずれもtransform slotへ入るが、emit形式、type-check、mock-hoist、config semanticsは同一ではない。
-本稿の実行例は`babel-jest`だけを使う。
+real browser の境界では Playwright や Vitest Browser Mode を使います。
+Playwright の `locator.click()` は、visibility、stability、enabled、pointer event を受け取れるかなどを確認してから action します。
 
-**Setup**はtest framework導入前後を分ける。
+jsdom を「軽量な browser」と考えるのではなく、**DOM logic を確認する別 runtime** と考える方が安全です。
 
-```js:examples/setup/setup-before.cjs
-console.log(`setupFiles: expect=${typeof expect}`);
-global.__BOOT_VALUE__ = 42;
-```
+## 6. 失敗例：test が始まらない — discovery / resolver / transform / setup を切り分ける
 
-```js:examples/setup/setup-after.cjs
-console.log(`setupFilesAfterEnv: expect=${typeof expect}`);
-
-expect.extend({
-  toBeBootValue(received) {
-    return {
-      pass: received === global.__BOOT_VALUE__,
-      message: () => 'value differs from boot value',
-    };
-  },
-});
-
-beforeEach(() => console.log('beforeEach from setup'));
-```
-
-```js:jest.setup.config.cjs
-module.exports = {
-  testEnvironment: 'node',
-  testMatch: ['<rootDir>/examples/setup/**/*.test.js'],
-  setupFiles: ['<rootDir>/examples/setup/setup-before.cjs'],
-  setupFilesAfterEnv: ['<rootDir>/examples/setup/setup-after.cjs'],
-};
-```
-
-```js:examples/setup/order.test.js
-test('uses setup from both stages', () => {
-  expect(42).toBeBootValue();
-});
-```
-
-framework導入前のglobal/polyfillは`setupFiles`、custom matcherやtest lifecycle hookは
-`setupFilesAfterEnv`へ置く。login済みuserや固定DB rowのようなbusiness stateはsetupへ隠さず、
-testから明示的に呼べるfactoryへ分ける。
-
-### TypeScript transformとsource map
-
-```json:babel.config.json
-{
-  "presets": ["@babel/preset-typescript"]
-}
-```
-
-```js:jest.ts.config.cjs
-module.exports = {
-  testEnvironment: 'node',
-  testMatch: ['<rootDir>/examples/transform/**/*.test.ts'],
-  moduleNameMapper: {
-    '^@app/(.*)$': '<rootDir>/examples/transform/src/$1',
-  },
-  transform: {
-    '^.+\\.ts$': [
-      'babel-jest',
-      {configFile: './babel.config.json'},
-    ],
-  },
-};
-```
-
-```ts:examples/transform/src/thrower.ts
-function explode(): never {
-  const message: string = 'mapped from TypeScript';
-  throw new Error(message);
-}
-
-module.exports = {explode};
-```
-
-```ts:examples/transform/source-map.test.ts
-const {explode} = require('@app/thrower');
-
-test('maps the stack to TypeScript', () => {
-  explode();
-});
-```
-
-```bash
-# PASS: setupの二段階を確認する
-npm run test:setup -- --runInBand
-
-# FAIL: intentional throw。stackは元TypeScriptを指す
-npm run test:ts -- \
-  --runInBand \
-  --runTestsByPath examples/transform/source-map.test.ts
-```
-
-意図的throwのstackは`examples/transform/src/thrower.ts:3:9`へ戻る。
-BabelのTypeScript transformはtype-checkではない。多段transformでlineがずれる場合は、generated output、各段のmap、
-`sources` path、前段mapの受け渡し、transform cacheを確認する。
+Jest を使うために、内部 pipeline を暗記する必要はありません。
+この図が役立つのは、test body へ入る前に失敗し、どの設定を調べるべきか分からないときです。
 
 ```text
-moduleが見つからない       → resolver（発生stageはload開始位置で決まる）
-syntaxを解釈できない       → transform / runtime mode
-expectやhookが存在しない   → setupFiles / setupFilesAfterEnv
-stack traceの行が合わない  → source map / transform chain
-実行順やmock結果が違う     → import / evaluation / registry
+config / discovery
+  → test environment を準備する
+  → setup module を load する
+  → test module と dependency を load / evaluate する
+       ├─ resolver: specifier から file を決める
+       ├─ transformer: source を実行可能な JavaScript へ変える
+       ├─ module evaluation: top-level を実行する
+       └─ test module 評価中: describe callback を実行し、
+          test と beforeEach などを登録する
+  → test module 評価完了後、beforeEach / test body を実行する
+  → result と source map 後の stack を report する
 ```
 
-## 11. 再現caseの索引
+### error から最初の調査先を選びます
 
-主要なfailure/fix pairは§5〜7のnamed fileを`--runTestsByPath`で単独実行する。
-意図的failureではexit codeだけでなく、expected/received値や固有errorを確認する。
-Node/jsdom、setup、source-mapは§9〜10のcommandを使う。worker観測ではPID、順序、mappingを固定しない。
+| 症状 | 最初に疑う場所 |
+|---|---|
+| `No tests found`、対象 file が列挙されない | discovery、`testMatch` / `testRegex`、ignore、CLI filter |
+| `Cannot find module` | resolver、alias、package exports、extension |
+| `Unexpected token`、型 annotation で parse error | transformer、module mode、Node.js 対応 syntax |
+| setup で `expect is not defined` | `setupFiles` と `setupFilesAfterEnv` の選択 |
+| `Test suite failed to run`、`Tests: 0 total` | setup / test module の load、top-level error、dependency failure |
+| stack trace の行が違う | source map、transform chain、stale transform cache |
+| mock 結果や実行順が違う | module load、evaluation、registry |
 
-## 12. 実務で使う診断checklist
+### setup の二段階
 
-- [ ] load中のfailureか、registration後のtest bodyか
-- [ ] target moduleはいつ、何回評価され、static importはmockより先に確定したか
-- [ ] mock登録とfactory評価を分けたか
-- [ ] reset対象はmock、spy、module、timerのどれで、古い参照を保持していないか
-- [ ] timer、Promise reaction、`queueMicrotask`、`nextTick`を分けたか
-- [ ] test、file、Runtime、worker、invocation、CI jobのどの境界か
-- [ ] filesystem、port、DB、Redisをrun/file固有にしたか
-- [ ] sandbox env、child env、Node/jsdom/browserのcontractを分けたか
-- [ ] module not foundはresolver、syntax errorはtransformを疑ったか
-- [ ] setup timingとsource-map後のstack位置を確認したか
+- `setupFiles`: test framework 導入前。polyfill や最低限の global 設定向け
+- `setupFilesAfterEnv`: `expect`、`jest`、`beforeEach` などが使える。custom matcher や共通 cleanup 向け
 
-## 13. JestからVitestへ移植できる知識
+business data の作成や login 済み user の準備まで global setup へ隠すと、test の前提が見えにくくなります。
+その種の state は、test から明示的に呼ぶ factory へ分けます。
 
-static/dynamic import、module evaluation、event loop、browser fidelity、外部resource、
-resolver/transform/source mapの診断法は移植しやすい。一方、mock、module reset、fake timer、worker/pool、
-setup、browser integrationは再確認する。Vitestは`vi.mock`検出時にsourceを変換するが、Jestと同一実装ではない
-（[Vitest: Mocking Modules](https://vitest.dev/guide/mocking/modules)）。
+### resolver と transformer は別の責務です
 
-## 理解確認問題
+alias が壊れている場合、Babel を追加しても直りません。TypeScript syntax を Node.js が parse できない場合、`moduleNameMapper` では直りません。
 
-### 問題1
+Babel、SWC、ts-jest は transformer として同じ位置に入りますが、emit 形式、type-check、mock hoisting、config semantics は同じではありません。
+実行前に「module が見つからない」のか、「見つかった source を実行できない」のかを分けます。
 
-```js
-console.log('B');
-import './dep.mjs';
-console.log('C');
-describe('x', () => {
-  console.log('D');
-  beforeAll(() => console.log('E'));
-  test('x', () => console.log('F'));
-});
+## 実務で読み返す 30 秒 checklist
+
+failure が出たら、上から順に確認します。
+
+- [ ] test file は discovery されたか。`No tests found` なら match / ignore / CLI filter を先に見る
+- [ ] test body の先頭 log まで到達したか。到達しないなら setup / module load / `beforeEach` を疑う
+- [ ] target module の初回 `require()` / import はいつか。mock、環境変数、fake clock はその前に設定したか
+- [ ] `describe` callback と test body を同じ実行時点だと考えていないか
+- [ ] 残っているのは mock 履歴か、module state か、pending timer か
+- [ ] module reset 後に再度読み込んだか。古い参照を保持していないか
+- [ ] timer callback 内に scheduled Promise reaction が残っていないか
+- [ ] `--runInBand` で消えるなら、DB、Redis、filesystem、port の collision を確認したか
+- [ ] Node.js、jsdom、real browser のどの contract を検証しているか
+- [ ] module not found は resolver、syntax error は transformer、`expect` 未定義は setup phase を調べたか
+
+### 安易に採用しない修正
+
+- 全 test で `resetModules()` を呼ぶ
+- CI の failure を `--runInBand` で隠す
+- mock を効かせるためだけに、あらゆる読み込みを遅延させる
+- jsdom test を browser interaction の証拠にする
+- timer API の後へ意味のない `await Promise.resolve()` を追加し続ける
+
+これらで green になっても、state ownership や runtime boundary の問題が残ることがあります。
+
+## Jest から Vitest へ持ち運べるもの
+
+そのまま使えるのは、module evaluation、event loop、外部 resource、Node.js / jsdom / browser、resolver / transform という考え方です。
+
+再確認が必要なのは、mock call の transform、module reset、fake timer、worker / pool、setup、Browser Mode です。
+Vitest も `vi.mock` を source transform で扱いますが、Jest と同じ実装・同じ境界ではありません。
+
+API 名が似ていることを、execution model が同じ証拠にしてはいけません。
+
+## まとめ
+
+RSpec 経験者が Jest で最初に学ぶべきなのは、matcher の追加ではありません。
+
+- module は test body より前に評価され得る
+- 同じ file の test は module instance を共有し得る
+- fake clock と Promise の完了は別である
+- test file の Runtime と、DB や port の隔離は別である
+- jsdom と real browser は別の contract を保証する
+- resolver、transformer、setup は別の failure stage である
+
+Jest で原因不明の failure が出たら、API 一覧を眺める前に、
+**いつ評価されたか、何が再利用されたか、どこまで隔離されたか**を確認してください。
+
+## 付録：掲載例を動かす最小 config
+
+意図的に失敗する test もあるため、対象 file を `--runTestsByPath` で指定します。
+
+```json:package.json
+{
+  "private": true,
+  "scripts": {
+    "test:cjs": "jest --config jest.cjs.config.cjs"
+  },
+  "devDependencies": {
+    "babel-jest": "30.4.1",
+    "jest": "30.4.2",
+    "jest-environment-jsdom": "30.4.1"
+  }
+}
 ```
 
-`dep.mjs`がtop-levelで`A`を出す。通常の順序とstageを答えよ。
+```js:jest.cjs.config.cjs
+module.exports = {
+  testEnvironment: 'node',
+  testMatch: ['<rootDir>/examples/**/*.test.js'],
+};
+```
 
-### 問題2
+```bash
+# mock 登録と factory 評価の順番を確認する
+npm run test:cjs -- --runInBand --runTestsByPath \
+  examples/mock-cjs/hoist.test.js
 
-CJSで`jest.mock('./clock', factory)`が`require('./service')`より下にあるのにmockが効き、
-factory logは`service`が`clock`を要求した時に出た。なぜ矛盾しないか。
+# 同じ file で module state が残る failure を確認する
+npm run test:cjs -- --runInBand --runTestsByPath \
+  examples/module-state/leak.test.js
 
-### 問題3
+# timer callback 内の Promise reaction を比較する
+npm run test:cjs -- --runInBand --runTestsByPath \
+  examples/fake-timers/sync-fails.test.js
+npm run test:cjs -- --runInBand --runTestsByPath \
+  examples/fake-timers/async-passes.test.js
+```
 
-ESMでstatic import後に`unstable_mockModule`を呼び、real implementationが使われた。最小修正を示せ。
-
-### 問題4
-
-call countだけ、spyのoriginal復元、module再評価、callback内隔離、pending timer破棄に使うAPIを答えよ。
-
-### 問題5
-
-`setTimeout`内でPromise reactionを登録する。100ms進め、reaction完了後にassertするAPIと理由を答えよ。
-
-### 問題6
-
-同じworkerの複数fileでuser moduleは毎回評価されたが、同じTCP portは衝突した。
-何が分離され、何が共有されたか。
-
-### 問題7
-
-次のload時failureで最初に疑うstageを答えよ。
-
-1. `Cannot find module '@app/clock'`
-2. TypeScriptの型annotation位置で`SyntaxError: Unexpected token ':'`
-3. `ReferenceError: document is not defined`
-
-## 解答・解説
-
-1. `A → B → C → D → E → F`。`A`はdependency evaluation、`B/C/D`はtest moduleの
-   top-levelとregistration、`E/F`はhook/test execution。
-2. transformがmock登録callを先行させる一方、factoryはtarget dependencyが要求されるまで遅延評価されるため。
-3. static importを外し、mock登録後に`await import('./service.mjs')`する。
-4. `clearAllMocks`、`restoreAllMocks`、`resetModules`後のreload、`isolateModules*`、`clearAllTimers`。
-5. `await advanceTimersByTimeAsync(100)`。sync版はtimer内のPromise reactionへ実行機会を与える前に戻り得る。
-6. test fileごとのRuntime/module registryは分離された。TCP portはhost kernelのexternal namespaceなので共有された。
-7. 順にresolver、transformまたはruntime mode、test environment。
+初回 install で lockfile を生成し、以後は `npm ci` を使います。exact な direct dependency だけでは、transitive dependency tree を固定できません。
 
 ## 参考資料
 
-- [Node.js v24.18.0 archive](https://nodejs.org/en/download/archive/v24.18.0) — release、LTS、npm version。
-- Jest: [ESM](https://jestjs.io/docs/ecmascript-modules)、[transform](https://jestjs.io/docs/code-transformation)、
-  [Jest Object](https://jestjs.io/docs/jest-object)、[config](https://jestjs.io/docs/configuration)、
-  [CLI](https://jestjs.io/docs/cli) — mock、registry、timer、setup、workerのpublic contract。
-- Jest v30.4.2 source: [runTest](https://github.com/jestjs/jest/blob/v30.4.2/packages/jest-runner/src/runTest.ts)、
-  [scheduler](https://github.com/jestjs/jest/blob/v30.4.2/packages/jest-core/src/testSchedulerHelper.ts)、
-  [process sandbox](https://github.com/jestjs/jest/blob/v30.4.2/packages/jest-util/src/createProcessObject.ts) — version-bound observation。
-- Node.js v24.18.0: [CJS](https://nodejs.org/docs/v24.18.0/api/modules.html)、
-  [ESM](https://nodejs.org/docs/v24.18.0/api/esm.html)、[Process](https://nodejs.org/docs/v24.18.0/api/process.html)、
-  [Timers](https://nodejs.org/docs/v24.18.0/api/timers.html) — module identityとevent-loop API。
-- [ECMAScript specification](https://tc39.es/ecma262/) / [ECMA-426](https://tc39.es/ecma426/) — module evaluation、Promise jobs、source map。
-- [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/) / [Babel TypeScript preset](https://babeljs.io/docs/babel-preset-typescript) — installとTS transform。
-- [jsdom README](https://github.com/jsdom/jsdom/blob/main/README.md) / [Playwright Actionability](https://playwright.dev/docs/actionability) — DOM emulatorとreal browserの境界。
-- Vitest: [Mocking Modules](https://vitest.dev/guide/mocking/modules) / [Browser Mode](https://vitest.dev/guide/browser/) — runner差。
+- [Jest: Code Transformation](https://jestjs.io/docs/code-transformation) — `babel-jest` と mock call hoisting。
+- [Jest: The Jest Object](https://jestjs.io/docs/jest-object) — module reset、isolation、fake timer API。
+- [Jest: Configuration](https://jestjs.io/docs/configuration) — environment、`setupFiles`、`setupFilesAfterEnv`。
+- [Jest: CLI Options](https://jestjs.io/docs/cli) — `--runInBand` と `--maxWorkers`。
+- [Jest v30.4.2 release](https://github.com/jestjs/jest/releases/tag/v30.4.2) — 本稿の Jest package version。
+- [Node.js v24.18.0 release](https://nodejs.org/en/blog/release/v24.18.0) — Node.js と npm の検証 version。
+- [Node.js v24.18.0 ESM](https://nodejs.org/docs/v24.18.0/api/esm.html) — static import、dynamic import、module evaluation。
+- [Node.js v24.18.0 CommonJS](https://nodejs.org/docs/v24.18.0/api/modules.html) — CommonJS の loading と cache。
+- [Node.js v24.18.0 Process](https://nodejs.org/docs/v24.18.0/api/process.html) — `process.nextTick` など。
+- [jsdom README](https://github.com/jsdom/jsdom) — layout や navigation を含む実装境界。
+- [Playwright: Actionability](https://playwright.dev/docs/actionability) — real pointer action 前の確認項目。
+- [Vitest: Mocking Modules](https://vitest.dev/guide/mocking/modules) — Vitest の module mock transform。
+- [Vitest: Browser Mode](https://vitest.dev/guide/browser/) — browser runtime での制約。
